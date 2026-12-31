@@ -4,7 +4,6 @@ import { $ } from "bun"
 import { createHash } from "node:crypto"
 import { mkdir, rm } from "fs/promises"
 import path from "path"
-import { Script } from "@opencode/script"
 import { embed } from "@opencode/script/highlights"
 import { createSolidTransformPlugin } from "@opentui/solid/bun-plugin"
 import type { BunPlugin } from "bun"
@@ -17,15 +16,17 @@ import { NativeArch } from "../../../script/native-arch"
 import { bundledModelsSnapshot, modelsSnapshotPlugin } from "../../core/script/models-snapshot"
 
 const dir = path.resolve(import.meta.dirname, "..")
-const binary = "opencode"
+const opm = process.argv.includes("--opm")
+// The launch slice targets the pinned release and its stock registration channel.
+if (opm) process.env.OPENCODE_VERSION ??= pkg.version
+const { Script } = await import("@opencode/script")
+const binary = opm ? "opm" : "opencode"
 const outdir = path.resolve(
   dir,
-  process.argv.find((arg) => arg.startsWith("--outdir="))?.slice("--outdir=".length) ?? "dist",
+  process.argv.find((arg) => arg.startsWith("--outdir="))?.slice("--outdir=".length) ?? (opm ? "dist-opm" : "dist"),
 )
 if (outdir === dir) throw new Error("--outdir must not be the package directory")
 process.chdir(dir)
-
-await rm(outdir, { recursive: true, force: true })
 
 const singleFlag = process.argv.includes("--single")
 const baselineFlag = process.argv.includes("--baseline")
@@ -33,7 +34,7 @@ const requestedTarget = process.env.OPENCODE_TARGET
 const skipInstall = process.argv.includes("--skip-install")
 const skipWebUi = process.argv.includes("--skip-web-ui")
 const solidPlugin = createSolidTransformPlugin()
-const highlights = Script.preview ? undefined : embed(process.env.OPENCODE_RELEASE_NOTES)
+const highlights = opm || Script.preview ? undefined : embed(process.env.OPENCODE_RELEASE_NOTES)
 const releaseAssets = new Map<string, Promise<Map<string, string>>>()
 const modelsSnapshot = modelsSnapshotPlugin(await bundledModelsSnapshot())
 
@@ -57,7 +58,7 @@ const allTargets: {
   { os: "win32", arch: "x64", avx2: false },
 ]
 
-const targets =
+const targets = (
   requestedTarget !== undefined
     ? allTargets.filter((item) => targetName(item) === `${binary}-${requestedTarget}`)
     : singleFlag
@@ -67,7 +68,10 @@ const targets =
           return item.abi === undefined
         })
       : allTargets
+).filter((item) => !opm || item.os === "linux")
 if (!targets.length) throw new Error(`Unknown build target: ${requestedTarget}`)
+// An OPM build may share a staging root with stock. Only replace its own target directories.
+if (!opm) await rm(outdir, { recursive: true, force: true })
 
 // Bun 1.4.4 skips native packages for the other libc by default, but the musl targets need them.
 if (!skipInstall)
@@ -181,7 +185,8 @@ export default { path: file, version: ${JSON.stringify(opencodePty.version)}, sh
     },
   }
   const target = targetName(item)
-  const name = target.replace(binary, "cli")
+  const name = opm ? target : target.replace(binary, "cli")
+  if (opm) await rm(path.join(outdir, name), { recursive: true, force: true })
   const executablePath = await compileExecutable(item)
   console.log(`building ${name}`)
   const result = await Bun.build({
@@ -223,9 +228,9 @@ export default { path: file, version: ${JSON.stringify(opencodePty.version)}, sh
     },
     define: {
       OPENCODE_VERSION: `'${Script.version}'`,
-      OPENCODE_CLI_NAME: "'opencode'",
+      OPENCODE_CLI_NAME: JSON.stringify(binary),
       OPENCODE_CHANNEL: `'${Script.channel}'`,
-      OPENCODE_ARTIFACT: `'cli'`,
+      OPENCODE_ARTIFACT: opm ? "'opm'" : "'cli'",
       ...(highlights ? { OPENCODE_RELEASE_HIGHLIGHTS: JSON.stringify(highlights) } : {}),
       OPENCODE_LIBC: item.os === "linux" ? `'${item.abi ?? "glibc"}'` : "undefined",
       // FFF_LIBC selects the fff native lib variant: "musl" or "gnu".

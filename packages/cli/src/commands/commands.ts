@@ -4,6 +4,7 @@ import { CliFlag } from "../framework/flag"
 import { Spec } from "../framework/spec"
 import { parseServerURL } from "../services/service-urls"
 import { Updater } from "../services/updater"
+import { OPM_BUILD } from "../version"
 
 export const PrintLogs = GlobalFlag.Setting("print-logs")({
   flag: Flag.Boolean("print-logs").pipe(
@@ -69,11 +70,39 @@ const LoginParams = {
   ),
 }
 
+const Install = Spec.make("install", {
+  description: "Install the OPM loader in the user OpenCode config directory",
+  params: {
+    stop: Flag.Boolean("stop").pipe(
+      Flag.withDescription("Stop a verified running OPM service and install (may interrupt active work)"),
+      Flag.withDefault(false),
+    ),
+    quit: Flag.Boolean("quit").pipe(
+      Flag.withDescription("Quit after backup if a verified OPM service is running"),
+      Flag.withDefault(false),
+    ),
+  },
+})
+
 const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME : "opencode", {
   description: "OpenCode command line interface",
   params: {
     ...ServerParams,
     ...PermissionParams,
+    ...(OPM_BUILD
+      ? {
+          showCoreIntro: Flag.Boolean("show-core-intro").pipe(
+            Flag.withDescription("Show the core loading screen before handing off to the OPM loader screen"),
+            Flag.withDefault(false),
+          ),
+          skipLoaderScreen: Flag.Boolean("skip-loader-screen").pipe(
+            Flag.withDescription(
+              "Skip startup.ts and use the core loading screen throughout (overrides --show-core-intro)",
+            ),
+            Flag.withDefault(false),
+          ),
+        }
+      : {}),
     directory: Argument.String("directory").pipe(
       Argument.withDescription("Directory to start OpenCode in"),
       Argument.optional,
@@ -91,6 +120,7 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
     prompt: Flag.String("prompt").pipe(Flag.withDescription("Prompt to use"), Flag.optional),
   },
   commands: [
+    ...(OPM_BUILD ? [Install] : []),
     Spec.make("upgrade", {
       description: "Upgrade OpenCode to the latest or a specific version",
       aliases: ["update"],

@@ -13,6 +13,7 @@ import {
   type ParentProps,
 } from "solid-js"
 import { Keymap } from "../context/keymap"
+import { useInteractivity } from "../context/interactivity"
 import { ThemeContextProvider, useTheme } from "../context/theme"
 import { InputRenderable, MouseButton, Renderable, RGBA, TextAttributes } from "@opentui/core"
 import { createStore } from "solid-js/store"
@@ -384,6 +385,7 @@ function init() {
 
   const renderer = useRenderer()
   const keymap = Keymap.use()
+  const interactive = useInteractivity()
 
   createEffect(() => {
     if (store.stack.length === 0) return
@@ -392,11 +394,19 @@ function init() {
   })
 
   let focus: Renderable | null
+  let refocusTimer: ReturnType<typeof setTimeout> | undefined
+  let deferredRefocus = false
   function refocus() {
-    setTimeout(() => {
+    clearTimeout(refocusTimer)
+    refocusTimer = setTimeout(() => {
       if (store.stack.length > 0) return
       if (!focus) return
       if (focus.isDestroyed) return
+      // Palette commands can open a fullscreen contribution before this deferred focus runs.
+      if (!interactive()) {
+        deferredRefocus = true
+        return
+      }
       function find(item: Renderable) {
         for (const child of item.getChildren()) {
           if (child === focus) return true
@@ -409,6 +419,12 @@ function init() {
       focus.focus()
     }, 1)
   }
+  createEffect(() => {
+    if (!interactive() || !deferredRefocus) return
+    deferredRefocus = false
+    refocus()
+  })
+  onCleanup(() => clearTimeout(refocusTimer))
 
   Keymap.createLayer(() => ({
     mode: "modal",

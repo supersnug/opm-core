@@ -15,6 +15,10 @@ export type ClientConnectionEvent = {
 
 export type ClientConnectionOptions = {
   readonly reconnect?: (signal: AbortSignal) => Promise<OpenCodeClient>
+  /** Pinned managed owner only. Never dial a stale client or admit a stream after verification fails. */
+  readonly resolveStream?: (
+    signal: AbortSignal,
+  ) => Promise<{ api: OpenCodeClient; admit: (signal: AbortSignal) => Promise<void> }>
   readonly onEvent: (event: OpenCodeEvent) => void
   readonly flushInterval?: number
   readonly pageLifecycle?: boolean
@@ -94,7 +98,20 @@ export function createClientConnection(initialApi: OpenCodeClient, options: Clie
     try {
       record(attempt === 0 ? "connecting" : "reconnecting", attempt)
       options.log?.info?.("event stream connecting", { attempt })
-      const iterator = api.event.subscribe({ signal: request.signal, onActivity: touch })[Symbol.asyncIterator]()
+      const resolve = async <T>(check: () => Promise<T>) => {
+        try {
+          return await check()
+        } catch (error) {
+          if (!signal.aborted) options.log?.info?.("server resolution failed", { attempt, error: errorMessage(error) })
+          throw error
+        }
+      }
+      const resolveStream = options.resolveStream
+      const target = resolveStream ? await resolve(() => resolveStream(request.signal)) : undefined
+      if (request.signal.aborted) return { error: request.signal.reason, connectedAt }
+      const iterator = (target?.api ?? api).event
+        .subscribe({ signal: request.signal, onActivity: touch })
+        [Symbol.asyncIterator]()
       const first = await iterator.next()
       if (signal.aborted) return { error: undefined, connectedAt }
       if (first.done)
@@ -105,6 +122,10 @@ export function createClientConnection(initialApi: OpenCodeClient, options: Clie
         }
       if (first.value.type !== "server.connected")
         return { error: new Error("Event stream did not start with server.connected"), connectedAt }
+      if (target) {
+        await resolve(() => target.admit(request.signal))
+        if (request.signal.aborted) return { error: request.signal.reason, connectedAt }
+      }
 
       clearTimeout(timeout)
       record("connected", attempt)

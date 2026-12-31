@@ -13,9 +13,9 @@ type Sidecar = {
 
 /**
  * Publish the ticket before stopping its owner so every replacement contender can adopt it.
- * Never throws: terminals are best-effort, so any failure replaces the service without a handoff.
+ * A guarded caller must abort replacement if it no longer owns a mutation.
  */
-export async function prepare(file: string, info: Info, timeout: number) {
+export async function prepare(file: string, info: Info, timeout: number, beforeMutation?: () => Promise<void>) {
   const existing = await read(file)
   if (existing !== undefined && existing.expiresAt > Date.now() && same(existing.source, info)) return
   const { OpenCode } = await import("./promise/index.js")
@@ -26,6 +26,7 @@ export async function prepare(file: string, info: Info, timeout: number) {
       auth: info.password === undefined ? undefined : { type: "basic", username: "opencode", password: info.password },
     }),
   })
+  if (beforeMutation) await beforeMutation()
   const handoff = await client.experimental.persistentPty
     .handoff({ signal: AbortSignal.timeout(timeout) })
     .then(parse)
@@ -33,14 +34,19 @@ export async function prepare(file: string, info: Info, timeout: number) {
       // Another caller may already have prepared and stopped this server.
       const concurrent = await read(file)
       if (concurrent !== undefined && concurrent.expiresAt > Date.now() && same(concurrent.source, info)) return
-      console.warn("Background service cannot hand off persistent terminals; shutting them down before replacement", cause)
+      const warning = "Background service cannot hand off persistent terminals; shutting them down before replacement"
+      if (beforeMutation) {
+        await beforeMutation()
+        console.warn(warning)
+      } else console.warn(warning, cause)
       await client.experimental.persistentPty.shutdown({ signal: AbortSignal.timeout(timeout) }).catch(() => {})
       return null
     })
   if (handoff === undefined) return
-  await publish(file, info, handoff).catch((cause: unknown) =>
-    console.warn("Failed to publish persistent terminal handoff", cause),
-  )
+  const publication = publish(file, info, handoff, beforeMutation)
+  // Guarded stop distinguishes verification failures from ordinary I/O failures.
+  if (beforeMutation) return publication
+  await publication.catch((cause: unknown) => console.warn("Failed to publish persistent terminal handoff", cause))
 }
 
 function parse(body: unknown) {
@@ -52,7 +58,12 @@ function parse(body: unknown) {
   return body.handoff
 }
 
-async function publish(file: string, info: Info, handoff: PersistentPty.Handoff | null) {
+async function publish(
+  file: string,
+  info: Info,
+  handoff: PersistentPty.Handoff | null,
+  beforeMutation?: () => Promise<void>,
+) {
   const temporary = `${file}.pty-handoff.${crypto.randomUUID()}.tmp`
   await writeFile(
     temporary,
@@ -63,7 +74,13 @@ async function publish(file: string, info: Info, handoff: PersistentPty.Handoff 
     } satisfies Sidecar),
     { mode: 0o600, flag: "wx" },
   )
-  await rename(temporary, file + ".pty-handoff").finally(() => rm(temporary, { force: true }))
+  try {
+    if (beforeMutation) await beforeMutation()
+    await rename(temporary, file + ".pty-handoff")
+  } finally {
+    // A cleanup error must not hide a failed ownership check.
+    await rm(temporary, { force: true }).catch(() => console.warn("Failed to remove temporary terminal handoff file"))
+  }
 }
 
 export async function environment(file: string, env?: Readonly<Record<string, string>>) {

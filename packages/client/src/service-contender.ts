@@ -9,29 +9,40 @@ export type ServiceContender = {
   readonly release: () => void
 }
 
+/** Optional private stream demultiplexer installed only for the recruited child. */
+export type ContenderProgress = {
+  readonly env: Readonly<Record<string, string>>
+  readonly stderr: (chunk: Buffer, diagnostic: (chunk: Buffer) => void) => void
+  readonly end: (diagnostic: (chunk: Buffer) => void) => void
+}
+
 const stderrLimit = 8 * 1024
 
 export function spawnServiceContender(
   command: string,
   args: ReadonlyArray<string>,
   env?: Readonly<Record<string, string | undefined>>,
+  progress?: ContenderProgress,
 ): ServiceContender {
   const child = spawn(command, args, {
     detached: true,
     windowsHide: true,
     stdio: ["ignore", "ignore", "pipe"],
-    env: { ...process.env, ...env },
+    env: { ...process.env, ...env, ...progress?.env },
   })
   let error: Error | undefined
   let closed = false
   let stderr = Buffer.alloc(0)
-  const onStderr = (chunk: Buffer) => {
+  const diagnostic = (chunk: Buffer) => {
     const tail = chunk.subarray(-stderrLimit)
     stderr =
       tail.length === stderrLimit
         ? Buffer.from(tail)
         : Buffer.concat([stderr.subarray(-(stderrLimit - tail.length)), tail])
   }
+  const onStderr = progress ? (chunk: Buffer) => progress.stderr(chunk, diagnostic) : diagnostic
+  const onProgressEnd = () => progress?.end(diagnostic)
+  if (progress) child.once("close", onProgressEnd)
   child.stderr?.on("data", onStderr)
   if (child.stderr !== null && "unref" in child.stderr && typeof child.stderr.unref === "function") child.stderr.unref()
   child.once("error", (cause) => {
@@ -47,6 +58,7 @@ export function spawnServiceContender(
     closed: () => closed,
     stderr: () => stderr.toString("utf8").trim(),
     release: () => {
+      if (progress) child.off("close", onProgressEnd)
       child.stderr?.off("data", onStderr)
       child.stderr?.resume()
       stderr = Buffer.alloc(0)
@@ -94,7 +106,10 @@ export function contenderPool(timing: EnsureTiming) {
       failure ??= finished.map(contenderFailure).find((error) => error !== undefined)
       if (finished.some((item) => item.child.exitCode === 0))
         spawnDelay = Math.min(spawnDelay * 2, timing.maxSpawnDelay)
-      finished.forEach((item) => contenders.delete(item))
+      finished.forEach((item) => {
+        item.release()
+        contenders.delete(item)
+      })
       return contenders.size === 0 ? failure : undefined
     },
     /**

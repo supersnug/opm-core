@@ -1,0 +1,201 @@
+import { appendFileSync, writeFileSync } from "node:fs"
+import { setTimeout } from "node:timers/promises"
+import type { TuiContribution } from "@opencode/tui"
+import { bootstrap, getMessaging, MessagingError, type BoundMessaging, type Route } from "./base-loader"
+
+const control = "/work/control"
+const recipient = { kind: "xplugin", name: "fixture-messaging-demo" }
+const pulse = "demo.pulse"
+const hello = "demo.hello"
+
+type LoaderContext = Parameters<typeof bootstrap>[0] &
+  ({ target: "service" } | { target: "terminal"; registerTuiSetup(setup: TuiContribution): void })
+
+export { setupFixture as bootstrap }
+
+function setupFixture(context: LoaderContext) {
+  bootstrap(context)
+  if (context.target !== "terminal") return
+  const role = process.env.OPM_DEMO_ROLE
+  if (role !== "peer" && role !== "driver") return
+  const manual = process.env.OPM_DEMO_MANUAL === "1"
+  const alpha = process.env.OPM_DEMO_ALPHA
+  const beta = process.env.OPM_DEMO_BETA
+
+  context.registerTuiSetup((host) => {
+    const life = new AbortController()
+    const status = {
+      setup: "waiting",
+      discovery: "waiting",
+      signal: "—",
+      request: "—",
+      toggle: "—",
+      receipt: "—",
+    }
+    let paint = () => {}
+    let busy = false
+    let sequence = 0
+    let demo: { binding: BoundMessaging; route: Route } | undefined
+    let expected: "Alpha" | "Beta" | undefined
+    host.onCleanup(() => {
+      life.abort()
+      demo?.binding.dispose()
+    })
+
+    async function discover() {
+      try {
+        const terminals = await getMessaging().discover()
+        const a = terminals.filter((terminal) => terminal.session === alpha).length
+        const b = terminals.filter((terminal) => terminal.session === beta).length
+        status.discovery = `Alpha=${a} Beta=${b} Other=${terminals.length - a - b}`
+        paint()
+        return { a, b }
+      } catch (error) {
+        status.discovery = describe(error)
+        paint()
+        throw error
+      }
+    }
+
+    async function ready() {
+      if (!alpha || !beta || alpha === beta) throw new Error("Expected distinct Alpha and Beta session IDs")
+      const binding = getMessaging().bind(recipient)
+      demo = { binding, route: { scope: { session: alpha }, to: recipient } }
+      binding.onSignal(pulse, (label) => {
+        try {
+          appendFileSync(`${control}/messaging-visual-delivery`, JSON.stringify({ role, label }) + "\n")
+          status.receipt = `${role} received ${label}`
+        } catch (error) {
+          status.receipt = describe(error)
+        }
+        paint()
+      })
+      binding.onRequest(hello, () => `hello from ${role}`)
+      await discover()
+      if (life.signal.aborted) return
+      writeFileSync(`${control}/messaging-visual-ready-${process.pid}`, "")
+      status.setup = "ready"
+      paint()
+    }
+    void ready().catch((error) => {
+      status.setup = describe(error)
+      paint()
+    })
+
+    if (!manual && role !== "driver") return
+
+    async function run(row: "signal" | "request" | "toggle" | "discovery", action: () => Promise<string>) {
+      if (busy || status.setup !== "ready") return
+      busy = true
+      status[row] = "pending"
+      paint()
+      try {
+        status[row] = await action()
+      } catch (error) {
+        status[row] = describe(error)
+      } finally {
+        busy = false
+        paint()
+      }
+    }
+
+    function refresh() {
+      return run("discovery", async () => {
+        await discover()
+        return status.discovery
+      })
+    }
+
+    async function toggle() {
+      if (host.activeSession()?.id !== alpha) throw new Error("Driver must be on Alpha to toggle the peer")
+      const before = await discover()
+      if (life.signal.aborted) return "closed"
+      const position = peerPosition(before)
+      if (expected) {
+        if (position !== expected) return `timeout waiting for prior move to ${expected}`
+        expected = undefined
+        return `peer on ${position}`
+      }
+      if (!position) throw new Error("Expected both TUIs on Alpha, or one on each session")
+      const target = position === "Alpha" ? "Beta" : "Alpha"
+      status.toggle = `waiting for peer on ${target}`
+      paint()
+      appendFileSync(`${control}/messaging-visual-toggle`, "toggle\n")
+      expected = target
+      const deadline = performance.now() + 8_000
+      // Discovery has no update stream. Check only while a requested move is pending.
+      while (performance.now() < deadline) {
+        await setTimeout(150, undefined, { signal: life.signal })
+        const after = await discover()
+        if (life.signal.aborted) return "closed"
+        if (peerPosition(after) === target) {
+          expected = undefined
+          return `peer on ${target}`
+        }
+      }
+      return `timeout waiting for peer on ${target}`
+    }
+
+    host.registerCommand({
+      id: "opm.fixture.messaging-demo",
+      title: "OPM Messaging Demo",
+      group: "OPM",
+      run() {
+        host.fullscreen.push((view) => {
+          view.text({ content: "OPM Messaging Demo" })
+          if (manual) view.text({ content: `Terminal: ${role} | Sends target Alpha foreground` })
+          const body = view.text({ content: "" })
+          view.text({
+            content: manual
+              ? "s Signal  r Request  d Refresh discovery  Esc Close"
+              : "s Signal  r Request  t Toggle peer  Esc Close",
+          })
+          paint = () => {
+            body.content = [
+              `Setup: ${status.setup}`,
+              `Foreground: ${status.discovery}`,
+              `Signal: ${status.signal}`,
+              `Request: ${status.request}`,
+              ...(manual ? [] : [`Toggle: ${status.toggle}`]),
+              `Receipt: ${status.receipt}`,
+            ].join("\n")
+          }
+          view.onCleanup(() => {
+            paint = () => {}
+          })
+          paint()
+          void refresh()
+          view.onKey((event) => {
+            if (event.ctrl || event.meta || event.shift) return
+            if (event.name === "escape") return view.dismiss()
+            const active = demo
+            if (!active) return
+            if (event.name === "s")
+              void run("signal", async () => {
+                const label = `${manual ? `${role}-` : ""}signal-${++sequence}`
+                const count = await active.binding.signal(pulse, active.route, label)
+                return `dispatched ${count} (${label})`
+              })
+            if (event.name === "r")
+              void run("request", async () => String(await active.binding.request(hello, active.route, null)))
+            if (manual && event.name === "d") void refresh()
+            if (!manual && event.name === "t") void run("toggle", toggle)
+          })
+        })
+      },
+    })
+  })
+}
+
+function peerPosition(counts: { a: number; b: number }) {
+  if (counts.a === 2 && counts.b === 0) return "Alpha"
+  if (counts.a === 1 && counts.b === 1) return "Beta"
+}
+
+function describe(error: unknown) {
+  if (error instanceof MessagingError) {
+    if (error.code === "ambiguous") return "ambiguous (multiple handlers)"
+    return `${error.code}: ${error.message}`
+  }
+  return `error: ${error instanceof Error ? error.message : String(error)}`
+}

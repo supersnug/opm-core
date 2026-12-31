@@ -6,8 +6,10 @@ import { createSimpleContext } from "./helper"
 import { createMediaCache } from "../util/media"
 import { useLog } from "./log"
 
+type Connection = { api: OpenCodeClient; url?: string; headers?: Record<string, string> }
 type ManagedService = {
-  reconnect: (signal: AbortSignal) => Promise<{ api: OpenCodeClient; url?: string; headers?: Record<string, string> }>
+  reconnect: (signal: AbortSignal) => Promise<Connection>
+  streamOwner?: (signal: AbortSignal) => Promise<Connection & { verify: (signal: AbortSignal) => Promise<void> }>
   restart: () => Promise<void>
 }
 
@@ -28,16 +30,27 @@ export const {
     let headers = props.headers
     let persistentPty = url ? createPersistentPtyClient(api, { url }) : undefined
     const media = createMediaCache(() => api)
+    const update = (next: Connection) => {
+      api = next.api
+      if (next.url) url = next.url
+      headers = next.headers
+      if (url) persistentPty = createPersistentPtyClient(api, { url })
+      return api
+    }
+    const streamOwner = service?.streamOwner
 
     const connection = createClientConnection(api, {
-      reconnect: service
+      reconnect: service && !streamOwner ? async (signal) => update(await service.reconnect(signal)) : undefined,
+      resolveStream: streamOwner
         ? async (signal) => {
-            const next = await service.reconnect(signal)
-            api = next.api
-            if (next.url) url = next.url
-            headers = next.headers
-            if (url) persistentPty = createPersistentPtyClient(api, { url })
-            return api
+            const next = await streamOwner(signal)
+            return {
+              api: next.api,
+              admit: async (signal) => {
+                await next.verify(signal)
+                if (!signal.aborted) update(next)
+              },
+            }
           }
         : undefined,
       onEvent(event) {

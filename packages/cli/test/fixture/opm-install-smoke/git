@@ -1,0 +1,35 @@
+#!/fixture/bun
+import assert from "node:assert/strict"
+import { appendFile } from "node:fs/promises"
+
+const control = "/work/control"
+const args = process.argv.slice(2)
+const source = "https://github.com/supersnug/opencode-plugin-manager.git"
+const branch = args.indexOf("--branch")
+const short = args.indexOf("-b")
+const validSource =
+  args.filter((arg) => arg === source).length === 1 &&
+  (args.includes("--branch=main") ||
+    (branch !== -1 && args[branch + 1] === "main") ||
+    (short !== -1 && args[short + 1] === "main"))
+
+const { destination, backupRoot, oldPid, outcome } = await Bun.file(`${control}/config.json`).json()
+const status = oldPid ? await Bun.file(`/proc/${oldPid}/stat`).text().catch(() => undefined) : undefined
+const ownerAlive = status !== undefined && !/\) [ZX] /.test(status)
+const backups = await Array.fromAsync(new Bun.Glob("**/old-only.txt").scan({ cwd: backupRoot })).catch(() => [])
+const oldBytes = await Bun.file(`${destination}/old-only.txt`).text().catch(() => null)
+await appendFile(`${control}/git.jsonl`, JSON.stringify({ args, validSource, backups, oldBytes, ownerAlive }) + "\n")
+assert.ok(args.includes("clone") && validSource, `Unexpected installer git invocation: ${JSON.stringify(args)}`)
+if (outcome === "fetch-failure") {
+  console.error("fixture: clone failed")
+  process.exit(23)
+}
+
+// Permit only the substitute file transport here; the product itself allows just HTTPS.
+const clone = Bun.spawn(
+  ["/usr/bin/git", "-c", "protocol.file.allow=always", ...args.map((arg) =>
+    arg === source ? `file://${control}/repo` : arg,
+  )],
+  { stdio: ["ignore", "inherit", "inherit"] },
+)
+process.exit(await clone.exited)

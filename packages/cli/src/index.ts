@@ -8,7 +8,7 @@ import { Commands } from "./commands/commands"
 import { Runtime } from "./framework/runtime"
 import { Observability } from "@opencode/util/observability"
 import { Updater } from "./services/updater"
-import { OPENCODE_ARTIFACT, OPENCODE_CHANNEL, OPENCODE_LOCAL, OPENCODE_VERSION } from "./version"
+import { OPENCODE_ARTIFACT, OPENCODE_CHANNEL, OPENCODE_LOCAL, OPENCODE_VERSION, OPM_BUILD } from "./version"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { AppProcess } from "@opencode/util/process"
@@ -48,10 +48,17 @@ const set = args.findIndex((arg, index) => arg === "service" && args[index + 1] 
 const kept = set === -1 ? args.length : set + (args[set + 2] === "env" ? 4 : 3)
 const loggedArgs = args.map((arg, index) => (index < kept ? arg : "<redacted>"))
 
+// These handlers own the stock installation or bypass managed connection resolution.
+function stockOnly<T>(load: () => Promise<T>) {
+  if (!OPM_BUILD) return load
+  return async () => ({ default: () => Effect.fail(new Error("This command is unavailable in the OPM launch build")) })
+}
+
 const Handlers = Runtime.handlers(Commands, {
   $: () => import("./commands/handlers/default"),
-  upgrade: () => import("./commands/handlers/upgrade"),
-  uninstall: () => import("./commands/handlers/uninstall"),
+  install: () => import("./commands/handlers/install"),
+  upgrade: stockOnly(() => import("./commands/handlers/upgrade")),
+  uninstall: stockOnly(() => import("./commands/handlers/uninstall")),
   acp: () => import("./commands/handlers/acp"),
   api: () => import("./commands/handlers/api"),
   auth: {
@@ -66,7 +73,7 @@ const Handlers = Runtime.handlers(Commands, {
   debug: {
     agents: () => import("./commands/handlers/debug/agents"),
     config: () => import("./commands/handlers/debug/config"),
-    "heap-dump": () => import("./commands/handlers/debug/heap-dump"),
+    "heap-dump": stockOnly(() => import("./commands/handlers/debug/heap-dump")),
     paths: () => import("./commands/handlers/debug/paths"),
   },
   mcp: {
@@ -91,7 +98,7 @@ const Handlers = Runtime.handlers(Commands, {
     list: () => import("./commands/handlers/machine/list"),
     remove: () => import("./commands/handlers/machine/remove"),
   },
-  pair: () => import("./commands/handlers/pair"),
+  pair: stockOnly(() => import("./commands/handlers/pair")),
   reload: () => import("./commands/handlers/reload"),
   session: {
     list: () => import("./commands/handlers/session/list"),
@@ -100,13 +107,13 @@ const Handlers = Runtime.handlers(Commands, {
     import: () => import("./commands/handlers/session/import"),
   },
   service: {
-    start: () => import("./commands/handlers/service/start"),
-    restart: () => import("./commands/handlers/service/restart"),
-    status: () => import("./commands/handlers/service/status"),
-    stop: () => import("./commands/handlers/service/stop"),
-    get: () => import("./commands/handlers/service/get"),
-    set: () => import("./commands/handlers/service/set"),
-    unset: () => import("./commands/handlers/service/unset"),
+    start: stockOnly(() => import("./commands/handlers/service/start")),
+    restart: stockOnly(() => import("./commands/handlers/service/restart")),
+    status: stockOnly(() => import("./commands/handlers/service/status")),
+    stop: stockOnly(() => import("./commands/handlers/service/stop")),
+    get: stockOnly(() => import("./commands/handlers/service/get")),
+    set: stockOnly(() => import("./commands/handlers/service/set")),
+    unset: stockOnly(() => import("./commands/handlers/service/unset")),
   },
   serve: () => import("./commands/handlers/serve"),
 })
@@ -171,6 +178,14 @@ Effect.gen(function* () {
   ),
   Effect.provide(NodeServices.layer),
   Effect.scoped,
+  Effect.andThen(
+    OPM_BUILD
+      ? Effect.gen(function* () {
+          const { OpmTerminalRestart } = yield* Effect.promise(() => import("./services/opm-terminal-restart"))
+          yield* Effect.try(() => OpmTerminalRestart.runIfArmed())
+        })
+      : Effect.void,
+  ),
   // runMain's default reporter logs the fatal cause to stdout. Write it to stderr instead: the
   // desktop and `Service.ensure` only capture stderr from `serve --service`, so this is the only
   // channel through which a startup failure's reason reaches the user.

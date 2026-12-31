@@ -1,12 +1,13 @@
 export * as ServerProcess from "./server-process"
 
 import { NodeServices } from "@effect/platform-node"
-import { Service } from "@opencode/client/effect/service"
+import { LoaderFingerprint, Service } from "@opencode/client/effect/service"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
-import { OPENCODE_ARTIFACT, OPENCODE_CHANNEL, OPENCODE_VERSION } from "./version"
+import { OPENCODE_ARTIFACT, OPENCODE_CHANNEL, OPENCODE_VERSION, OPM_BUILD } from "./version"
 import { AppProcess } from "@opencode/util/process"
 import { randomBytes, randomUUID } from "node:crypto"
+import path from "node:path"
 import { Effect, Option, Redacted, Schema } from "effect"
 import { PersistentPty } from "@opencode/schema/persistent-pty"
 import { HttpServer } from "effect/http"
@@ -18,7 +19,10 @@ import { RetainedImage } from "./services/retained-image"
 import { ServiceRegistration } from "./services/service-registration"
 import { RemoteTunnel } from "./services/remote-tunnel"
 import { WebUi } from "./services/web-ui"
+import { OpmBootstrapProgress } from "./services/opm-bootstrap-progress"
+import { withOpmBootstrapLock } from "./services/opm-launch-coordination"
 import { databasePath } from "./database-path"
+import type { OpmMessagingSetup } from "./services/opm-messaging-host"
 
 export type Mode = "default" | "service" | "stdio"
 
@@ -29,9 +33,34 @@ export type Options = {
   readonly cors?: readonly string[]
 }
 
+const LOADER_HANDOFF = "OPENCODE_INTERNAL_OPM_LOADER"
+const LoaderSelection = Schema.Struct({
+  directory: Schema.String.check(Schema.makeFilter((directory) => path.isAbsolute(directory))),
+  fingerprint: LoaderFingerprint,
+})
+export type LoaderSelection = typeof LoaderSelection.Type
+const decodeLoader = Schema.decodeUnknownOption(Schema.fromJsonString(LoaderSelection))
+
+/** Internal spawn environment; the child consumes this before applying its saved environment. */
+export function loaderEnvironment(loader?: LoaderSelection) {
+  return { [LOADER_HANDOFF]: loader === undefined ? "" : JSON.stringify(loader) }
+}
+
 // The process effect lives until server shutdown; tracing it would parent every request to one process-lifetime trace.
 export const run = Effect.fnUntraced(function* (options: Options) {
-  return yield* processEffect(options).pipe(
+  const inherited = process.env[LOADER_HANDOFF]
+  if (OPM_BUILD) delete process.env[LOADER_HANDOFF]
+  const loader =
+    OPM_BUILD && options.mode === "service" && inherited !== undefined
+      ? Option.getOrUndefined(decodeLoader(inherited))
+      : undefined
+  const status = OPM_BUILD && options.mode === "service" ? OpmBootstrapProgress.take() : undefined
+  if (OPM_BUILD && options.mode === "service") {
+    if (!loader) return yield* Effect.fail(new Error("Starting an OPM background service requires a selected loader"))
+    const file = path.join(Global.Path.state, ServiceConfig.filename())
+    if (yield* inspectOpmIncumbent(file, loader).pipe(Effect.provide(NodeServices.layer))) return
+  }
+  return yield* processEffect(options, loader, status).pipe(
     Effect.provide(
       LayerNode.compile(LayerNode.group([Global.node, AppProcess.node]), {
         replacements: [
@@ -45,7 +74,24 @@ export const run = Effect.fnUntraced(function* (options: Options) {
   )
 })
 
-const processEffect = Effect.fnUntraced(function* (options: Options) {
+const inspectOpmIncumbent = Effect.fnUntraced(function* (file: string, loader: LoaderSelection) {
+  const owner = yield* Service.inspectVerified({ file })
+  if (!owner) return false
+  if (
+    owner.info.mode !== "opm" ||
+    owner.info.version !== OPENCODE_VERSION ||
+    owner.info.loaderFingerprint !== loader.fingerprint ||
+    owner.state === "failed"
+  )
+    return yield* Effect.fail(new Error("Another service owns the local registration; launch opm interactively"))
+  return true
+})
+
+const processEffect = Effect.fnUntraced(function* (
+  options: Options,
+  loader?: LoaderSelection,
+  status?: (message: string) => void,
+) {
   const inherited = process.env.OPENCODE_PTY_HANDOFF
   delete process.env.OPENCODE_PTY_HANDOFF
   const handoff =
@@ -73,11 +119,20 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
       const port = options.port ?? config.port ?? (options.mode === "service" ? ServiceConfig.defaultPort() : undefined)
       const findIncumbent =
         serviceOptions !== undefined && port !== undefined
-          ? Service.incumbent({ ...serviceOptions, url: serviceURL(hostname, port) })
+          ? loader
+            ? inspectOpmIncumbent(serviceOptions.file, loader)
+            : Service.incumbent({ ...serviceOptions, url: serviceURL(hostname, port) }).pipe(
+                Effect.map((owner) => owner !== undefined),
+              )
           : undefined
-      if (findIncumbent !== undefined && (yield* findIncumbent) !== undefined) return
+      if (!loader && findIncumbent !== undefined && (yield* findIncumbent)) return
       // Desktop can launch the service directly without injecting its saved environment.
-      Object.assign(process.env, ServiceConfig.processEnv(config.env))
+      const savedEnvironment = { ...ServiceConfig.processEnv(config.env) }
+      if (OPM_BUILD) {
+        delete savedEnvironment[LOADER_HANDOFF]
+        delete savedEnvironment[OpmBootstrapProgress.envKey]
+      }
+      Object.assign(process.env, savedEnvironment)
       // Keep a package-manager or curl install replaceable while the service runs; Desktop updates its own copy.
       if (options.mode === "service" && process.platform === "win32" && RetainedImage.installed(global.home))
         yield* RetainedImage.retain(global.cache, "service")
@@ -97,6 +152,13 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
       if (!password) return yield* Effect.fail(new Error("Missing server password"))
       const instanceID = randomUUID()
       const transform = yield* WebUi.handler()
+      const backup =
+        loader && serviceOptions
+          ? (yield* Effect.promise(() => import("./services/opm-loader-backup"))).OpmLoaderBackup.handler({
+              instanceID,
+              password,
+            })
+          : undefined
       const remote = { urls: [] as ReadonlyArray<string> }
       const launch = start(
         {
@@ -152,19 +214,59 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
         serviceOptions === undefined
           ? undefined
           : {
-              onListen: (address, shutdown) =>
-                Effect.gen(function* () {
-                  if (!config.password) yield* ServiceConfig.password(password)
-                  return yield* ServiceRegistration.register({
+              onListen: (address, shutdown) => {
+                const register = Effect.gen(function* () {
+                  let messaging: OpmMessagingSetup | undefined
+                  if (loader) {
+                    if (yield* inspectOpmIncumbent(serviceOptions.file, loader))
+                      return yield* Effect.fail(new Error("An OPM background service registered during launch"))
+                    const { OpmLoaderError, runLoader } = yield* Effect.promise(
+                      () => import("./services/opm-loader-bootstrap"),
+                    )
+                    yield* Effect.tryPromise({
+                      try: () =>
+                        runLoader({
+                          ...loader,
+                          target: "service",
+                          status,
+                          onMessagingSetup: (setup) => (messaging = setup),
+                        }),
+                      catch: (cause) =>
+                        new Error(
+                          cause instanceof OpmLoaderError
+                            ? `OPM service loader bootstrap failed: ${cause.message}`
+                            : "OPM service loader bootstrap failed",
+                        ),
+                    })
+                  }
+                  if (!OPM_BUILD && !config.password) yield* ServiceConfig.password(password)
+                  const cleanup = yield* ServiceRegistration.register({
                     address,
                     password,
                     id: instanceID,
                     file: serviceOptions.file,
+                    loaderFingerprint: loader?.fingerprint,
                     shutdown,
                   })
-                }),
+                  const setup = messaging
+                  return yield* Effect.gen(function* () {
+                    if (OPM_BUILD && !config.password) yield* ServiceConfig.password(password)
+                    if (!setup || process.platform !== "linux") return cleanup
+                    const { startServiceMessaging } = yield* Effect.promise(
+                      () => import("./services/opm-messaging-host"),
+                    )
+                    const link = yield* Effect.tryPromise({
+                      try: () => startServiceMessaging(setup, { instanceID, password }),
+                      catch: () => new Error("OPM service messaging could not start"),
+                    })
+                    return Effect.sync(() => link.close()).pipe(Effect.ensuring(cleanup))
+                  }).pipe(Effect.onError(() => cleanup))
+                })
+                // Bind first; arbitrate by registration as well, even if contenders bound different ports.
+                return loader ? withOpmBootstrapLock(serviceOptions.file, register) : register
+              },
             },
-        transform,
+        backup ? (app) => backup(transform(app)) : transform,
         () => remote.urls,
       )
       const server = yield* launch.pipe(
@@ -174,7 +276,7 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
             const deadline = Date.now() + 15_000
             while (Date.now() < deadline) {
               const found = yield* findIncumbent.pipe(Effect.timeoutOption(deadline - Date.now()))
-              if (Option.isSome(found) && found.value !== undefined) return
+              if (Option.isSome(found) && found.value) return
               yield* Effect.sleep("100 millis")
               if (Date.now() >= deadline) break
               // Failed binds close their scope; a successful bind may take longer than this window to boot.

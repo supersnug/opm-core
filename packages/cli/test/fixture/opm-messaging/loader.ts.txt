@@ -1,0 +1,90 @@
+import { appendFileSync, renameSync, watch, writeFileSync } from "node:fs"
+import { bootstrap as bootstrapMessaging, getMessaging } from "./base-loader"
+
+const control = "/work/control"
+const prefix = `messaging-${process.pid}-`
+const service = { scope: "service", to: { kind: "xplugin", name: "fixture-service" } }
+const patch = { scope: "current", to: { patch: "fixture-patch" } }
+const terminal = (session) => ({ scope: { session }, to: { kind: "xplugin", name: "fixture-terminal" } })
+
+export function bootstrap(context) {
+  bootstrapMessaging({
+    registerMessaging(setup) {
+      context.registerMessaging((host) => {
+        setup(host)
+        if (host.target !== "service") return
+        appendFileSync(`${control}/messaging-service`, `${process.pid}\n`)
+        const plugin = getMessaging().bind(service.to)
+        plugin.onRequest("fixture.service-pid", () => process.pid)
+        plugin.onRequest("fixture.forward", (session) =>
+          plugin.request("fixture.terminal-pid", terminal(session), null),
+        )
+        plugin.onRequest("fixture.service-signal", ({ session, label }) =>
+          plugin.signal("fixture.pulse", terminal(session), label),
+        )
+      })
+    },
+  })
+  if (context.target !== "terminal") return
+  context.registerTuiSetup((host) => {
+    const messaging = getMessaging()
+    const plugin = messaging.bind(terminal("").to)
+    const quiet = messaging.bind({ kind: "xplugin", name: "fixture-quiet" })
+    const tool = messaging.bind({ kind: "xtool", name: "fixture-tool" })
+    const fn = messaging.bind({ ...patch.to, function: "fixture-function" })
+    plugin.onRequest("fixture.terminal-pid", () => process.pid)
+    plugin.onSignal("fixture.pulse", recordSignal)
+    quiet.onSignal("fixture.other-signal", recordSignal)
+    fn.onRequest("fixture.terminal-pid", () => process.pid)
+    fn.onSignal("fixture.pulse", recordSignal)
+    host.onCleanup(() => [plugin, quiet, tool, fn].forEach((binding) => binding.dispose()))
+    watchCommands(host, async ({ op, session, label }) => {
+      if (op === "discover") return (await messaging.discover()).map((item) => item.session)
+      if (op === "service") return tool.request("fixture.service-pid", service, null)
+      if (op === "service-forward") return tool.request("fixture.forward", service, session)
+      if (op === "service-signal") return tool.request("fixture.service-signal", service, { session, label })
+      if (op === "local") return tool.request("fixture.terminal-pid", patch, null)
+      if (op === "local-signal") return tool.signal("fixture.pulse", patch, label)
+      if (op === "request") return tool.request("fixture.terminal-pid", terminal(session), null)
+      if (op === "signal") return tool.signal("fixture.pulse", terminal(session), label)
+      if (op === "missing") {
+        return tool.signal(
+          "fixture.pulse",
+          {
+            scope: { session },
+            to: { kind: "xplugin", name: "fixture-quiet" },
+          },
+          label,
+        )
+      }
+      throw new Error(`Unknown fixture operation: ${op}`)
+    })
+  })
+}
+
+function watchCommands(host, run) {
+  const watcher = watch(control, (_, name) => {
+    if (!name?.startsWith(prefix) || !name.endsWith(".in")) return
+    void answer(`${control}/${name}`)
+  })
+  const seen = new Set()
+  async function answer(file) {
+    if (seen.has(file)) return
+    seen.add(file)
+    const input = await Bun.file(file).json()
+    const result = await Promise.resolve()
+      .then(() => run(input))
+      .then(
+        (value) => ({ ok: true, value }),
+        (error) => ({ ok: false, code: error.code, message: error.message }),
+      )
+    writeFileSync(`${file}.part`, JSON.stringify(result))
+    renameSync(`${file}.part`, `${file}.out`)
+  }
+  host.onCleanup(() => watcher.close())
+  writeFileSync(`${control}/messaging-ready-${process.pid}`, "")
+}
+
+function recordSignal(label) {
+  appendFileSync(`${control}/messaging-delivery`, JSON.stringify({ pid: process.pid, label }) + "\n")
+}

@@ -10,6 +10,7 @@ import { HttpServerResponse } from "effect/http"
 import { HttpApiBuilder, HttpApiSchema } from "effect/http-api"
 import { SessionMediaMessageResponse } from "@opencode/protocol/groups/message"
 import { SessionMediaInboxResponse } from "@opencode/protocol/groups/session"
+import { hasHooks, invokeHook } from "@opencode/util/opm-named-hooks"
 import { Api } from "../api"
 import { wantsMediaRefs } from "../media-uri"
 import {
@@ -166,11 +167,14 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
       .handle(
         "session.get",
         Effect.fn(function* (ctx) {
-          return {
-            data: yield* session
-              .get(ctx.params.sessionID)
-              .pipe(Effect.catchTag("Session.NotFoundError", missingSession)),
-          }
+          const data = yield* requireSession(ctx.params.sessionID)
+          const title = data.title
+          if (title === undefined || !hasHooks("service.session.readTitle")) return { data }
+          const readTitle = yield* Effect.tryPromise({
+            try: () => invokeHook("service.session.readTitle", [title], (value) => value),
+            catch: () => new Error("Named hook service.session.readTitle failed"),
+          }).pipe(Effect.orDie)
+          return { data: Session.Info.make({ ...data, title: readTitle }) }
         }),
       )
       .handle(

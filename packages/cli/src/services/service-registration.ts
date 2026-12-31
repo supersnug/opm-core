@@ -5,7 +5,7 @@ import path from "node:path"
 import { Effect, FileSystem, Schedule, Schema } from "effect"
 import { HttpServer } from "effect/http"
 import { NetAddress } from "effect/net"
-import { OPENCODE_VERSION } from "../version"
+import { OPENCODE_VERSION, OPM_BUILD } from "../version"
 
 const infoJson = Schema.fromJsonString(Service.Info)
 const encodeInfo = Schema.encodeEffect(infoJson)
@@ -16,12 +16,14 @@ export const register = Effect.fnUntraced(function* (options: {
   readonly password: string
   readonly id: string
   readonly file: string
+  readonly loaderFingerprint?: string
   readonly shutdown: Effect.Effect<void>
 }) {
   const fs = yield* FileSystem.FileSystem
   const temp = options.file + "." + options.id + ".tmp"
   yield* fs.makeDirectory(path.dirname(options.file), { recursive: true })
   const info = {
+    ...(OPM_BUILD ? { mode: "opm" as const, loaderFingerprint: options.loaderFingerprint } : {}),
     id: options.id,
     version: OPENCODE_VERSION,
     url: HttpServer.formatAddress(options.address),
@@ -31,19 +33,16 @@ export const register = Effect.fnUntraced(function* (options: {
   const encoded = yield* encodeInfo(info)
   const current = fs.readFileString(options.file).pipe(Effect.flatMap(decodeInfo))
   const owns = (found: Info) =>
+    (!OPM_BUILD || (found.mode === info.mode && found.loaderFingerprint === info.loaderFingerprint)) &&
     found.id === info.id &&
     found.version === info.version &&
     found.url === info.url &&
     found.pid === info.pid &&
     found.password === info.password
-  yield* fs
-    .writeFileString(temp, encoded, { mode: 0o600 })
-    .pipe(
-      // Windows rename can fail with EPERM while a contender or test polls the registration file.
-      Effect.andThen(
-        fs.rename(temp, options.file).pipe(Effect.retry({ times: 20, schedule: Schedule.spaced("10 millis") })),
-      ),
-    )
+  yield* fs.writeFileString(temp, encoded, { mode: 0o600 })
+  if (OPM_BUILD) yield* fs.link(temp, options.file).pipe(Effect.ensuring(fs.remove(temp).pipe(Effect.ignore)))
+  // Windows rename can fail with EPERM while a contender or test polls the registration file.
+  else yield* fs.rename(temp, options.file).pipe(Effect.retry({ times: 20, schedule: Schedule.spaced("10 millis") }))
   yield* current.pipe(
     Effect.catchCause((cause) =>
       Effect.logWarning("managed service registration check failed; shutting down", {

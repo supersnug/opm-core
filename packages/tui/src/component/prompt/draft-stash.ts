@@ -5,7 +5,7 @@ import type { PromptRef } from "./index"
 // Holds one in-progress draft per tab across Prompt remounts. A draft is
 // consumed on take: restoring it moves it out of the stash, so a stale copy
 // never shadows newer input.
-export type DraftEntry = { prompt: PromptInfo; cursor: number }
+export type DraftEntry = { prompt: PromptInfo; cursor: number; onRestore?: () => void }
 
 const byTab = new Map<string | undefined, DraftEntry>()
 
@@ -17,6 +17,10 @@ export function takeDraft(sessionID: string | undefined) {
 
 export function saveDraft(sessionID: string | undefined, entry: DraftEntry) {
   byTab.set(sessionID, entry)
+}
+
+export function hasInactiveDraft(sessionID: string | undefined) {
+  return Array.from(byTab.keys()).some((key) => key !== sessionID)
 }
 
 const composers = new Map<string | undefined, PromptRef>()

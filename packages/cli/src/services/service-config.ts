@@ -1,5 +1,5 @@
 import { Global } from "@opencode/util/global"
-import { OPENCODE_CHANNEL, OPENCODE_VERSION } from "../version"
+import { OPENCODE_CHANNEL, OPENCODE_VERSION, OPM_BUILD } from "../version"
 import { Hash } from "@opencode/util/hash"
 import { Service } from "@opencode/client/effect/service"
 import { Effect, FileSystem, Option, Schedule, Schema } from "effect"
@@ -142,7 +142,7 @@ export function processEnv(env: Info["env"]) {
 
 export const options = Effect.fnUntraced(function* (input: { readonly checkVersion?: boolean } = {}) {
   const { file, legacyRegistrationFiles } = yield* paths
-  yield* Effect.forEach(legacyRegistrationFiles, (legacy) => migrateRegistration(legacy, file))
+  if (!OPM_BUILD) yield* Effect.forEach(legacyRegistrationFiles, (legacy) => migrateRegistration(legacy, file))
   return {
     file,
     version: input.checkVersion ? OPENCODE_VERSION : undefined,
@@ -153,11 +153,22 @@ export const options = Effect.fnUntraced(function* (input: { readonly checkVersi
 
 export const read = Effect.fn("cli.service-config.read")(function* () {
   const { fs, configFile, legacyConfigFile } = yield* paths
-  if (legacyConfigFile) yield* migrateConfig(legacyConfigFile, configFile)
-  const text = yield* fs.readFileString(configFile).pipe(Effect.option)
+  if (legacyConfigFile && !OPM_BUILD) yield* migrateConfig(legacyConfigFile, configFile)
+  const readConfig = fs.readFileString(configFile)
+  const text = yield* OPM_BUILD
+    ? readConfig.pipe(
+        Effect.map(Option.some),
+        Effect.catchIf(
+          (e) => e.reason._tag === "NotFound",
+          () => Effect.succeed(Option.none<string>()),
+        ),
+      )
+    : readConfig.pipe(Effect.option)
   if (Option.isNone(text)) return {} as Info
   const info = yield* decodeInfo(text.value).pipe(Effect.option)
   if (Option.isSome(info)) return info.value
+  if (OPM_BUILD)
+    return yield* Effect.fail(new Error("OPM cannot use the current service configuration; left unchanged"))
   const legacy = decodeLegacy(text.value)
   if (Option.isNone(legacy)) return {} as Info
   // Repair the file in place so every reader sees the same route.

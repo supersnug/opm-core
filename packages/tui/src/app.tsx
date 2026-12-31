@@ -1,6 +1,6 @@
 import { existsSync } from "fs"
 import path from "path"
-import { render, useRenderer, useTerminalDimensions } from "@opentui/solid"
+import { render, useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
 import "./component/spinner-renderable"
 import { Effect, Latch } from "effect"
 import { Service, type Endpoint } from "@opencode/client/effect/service"
@@ -13,16 +13,18 @@ import { ExitProvider, useExit } from "./context/exit"
 import { EpilogueProvider } from "./context/epilogue"
 import { epilogue, type SessionEpilogue } from "./util/presentation"
 import { Selection } from "./util/selection"
+import { TuiHostBoundary, type TuiContribution, type TuiLifecycleActions } from "./host"
 import {
   CliRenderEvents,
   createCliRenderer,
   getTreeSitterClient,
   MouseButton,
+  RendererControlState,
   type CliRenderer,
   type CliRendererConfig,
   type ThemeMode,
 } from "@opentui/core"
-import { RouteProvider, useRoute } from "./context/route"
+import { RouteProvider, useRoute, type HomeRoute, type SessionRoute } from "./context/route"
 import {
   Switch,
   Match,
@@ -30,6 +32,7 @@ import {
   createMemo,
   ErrorBoundary,
   createSignal,
+  on,
   onMount,
   onCleanup,
   batch,
@@ -115,6 +118,7 @@ import { ClientMcp } from "./context/client-mcp"
 import { PanelProvider, usePanel } from "./context/panel"
 import { SessionFrame } from "./component/session-frame"
 import { createTuiClipboard } from "./clipboard"
+import { hasInactiveDraft, saveDraft, type DraftEntry } from "./component/prompt/draft-stash"
 
 const appGlobalBindingCommands = ["session.list", "session.new", "open.menu", "terminal.suspend"] as const
 
@@ -188,6 +192,14 @@ const appBindingCommands = [
   "app.toggle.paste_summary",
 ] as const
 
+export type TuiTerminalHandoff = {
+  readonly renderer: CliRenderer
+  readonly mode: ThemeMode | null
+  readonly complete: () => void
+  /** Replace the previous view within the existing Solid root. */
+  readonly mount?: (view: () => JSX.Element) => void
+}
+
 export type TuiInput = {
   app: TuiApp
   server: {
@@ -196,6 +208,9 @@ export type TuiInput = {
     service?: {
       reconnect: (signal: AbortSignal) => Promise<Endpoint>
       restart: () => Promise<void>
+      streamOwner?: (
+        signal: AbortSignal,
+      ) => Promise<{ endpoint: Endpoint; verify: (signal: AbortSignal) => Promise<void> }>
     }
   }
   args: Args
@@ -203,46 +218,77 @@ export type TuiInput = {
   updater?: UpdateSource
   packages: PackageSource
   environment?: Readonly<Record<string, string>>
-  terminalHandoff?: () => Promise<
-    | {
-        readonly renderer: CliRenderer
-        readonly mode: ThemeMode | null
-        readonly complete: () => void
-      }
-    | undefined
-  >
+  contribute?: TuiContribution
+  /** Supplied only by the verified implicit managed OPM CLI path. */
+  managedLifecycle?: Pick<TuiLifecycleActions, "restartService" | "stopService">
+  /** Stage private state while the renderer is still live; arm the replacement only after teardown. */
+  stageTerminalRestart?: (state: TuiRestartState) => () => void
+  restoreTerminal?: { state: TuiRestartState; onDraftRestored: () => void }
+  onActiveSession?: (id: string | undefined) => void
+  terminalHandoff?: () => Promise<TuiTerminalHandoff | undefined>
   log?: LogSink
 }
 
 export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
-  const log = input.log ?? (() => {})
   const global = yield* Global.Service
+  const log = input.log ?? (() => {})
+  const endpoint = input.server.endpoint
   const config = Config.resolve(yield* Effect.tryPromise(() => input.config.get()), {
     terminalSuspend: process.platform !== "win32",
   })
-  const headers = Service.headers(input.server.endpoint)
-  const options = {
-    baseUrl: input.server.endpoint.url,
-    headers,
-    fetch: noTimeoutFetch,
-  }
-  const api = OpenCode.make(options)
-  const location = yield* Effect.tryPromise(() => api.file.list({ location: { directory: process.cwd() } })).pipe(
+  const headers = Service.headers(endpoint)
+  const api = OpenCode.make({ baseUrl: endpoint.url, headers, fetch: noTimeoutFetch })
+  const location = yield* Effect.tryPromise((signal) =>
+    api.file.list({ location: { directory: process.cwd() } }, { signal }),
+  ).pipe(
     Effect.map((response) => response.location),
-    Effect.catch(() => Effect.tryPromise(() => api.location.get())),
+    Effect.catch(() => Effect.tryPromise((signal) => api.location.get(undefined, { signal }))),
   )
   const directory = location.directory
-  const pluginDirectories = yield* Effect.promise(() => localPluginDirectories(process.cwd(), global.config))
+  const pluginDirectories = yield* Effect.tryPromise(() => localPluginDirectories(process.cwd(), global.config))
+  const restored = input.restoreTerminal
+  const initialRoute = restored?.state.route
+  if (restored?.state.draft)
+    saveDraft(initialRoute?.type === "session" ? initialRoute.sessionID : undefined, {
+      ...restored.state.draft,
+      onRestore: restored.onDraftRestored,
+    })
   const handoff = input.terminalHandoff ? yield* Effect.promise(input.terminalHandoff) : undefined
+  // Startup CLI arguments can submit a prompt, resume a different route or create a session.
+  const args = initialRoute ? { auto: input.args.auto } : input.args
   const managed = input.server.service
+  const streamOwner = managed?.streamOwner
+  const actions = input.managedLifecycle
+  let captureRestart: (() => TuiRestartState) | undefined
+  const bindRestartCapture = (capture: (() => TuiRestartState) | undefined) => (captureRestart = capture)
+  let restart: (() => void) | undefined
+  let busy = false
+  let terminalClosed = false
+  const exclusive = (action: () => Promise<void>) => async () => {
+    if (terminalClosed) throw new Error("This TUI is closed.")
+    if (busy) throw new Error("A lifecycle action is already running.")
+    busy = true
+    try {
+      await action()
+    } finally {
+      busy = false
+    }
+  }
+  const restartService = actions && exclusive(actions.restartService)
+  const resolveEndpoint = (endpoint: Endpoint) => {
+    const next = { baseUrl: endpoint.url, headers: Service.headers(endpoint), fetch: noTimeoutFetch }
+    return { api: OpenCode.make(next), url: endpoint.url, headers: next.headers }
+  }
   const service = managed
     ? {
-        reconnect: async (signal: AbortSignal) => {
-          const endpoint = await managed.reconnect(signal)
-          const next = { baseUrl: endpoint.url, headers: Service.headers(endpoint), fetch: noTimeoutFetch }
-          return { api: OpenCode.make(next), url: endpoint.url, headers: next.headers }
-        },
-        restart: managed.restart,
+        reconnect: async (signal: AbortSignal) => resolveEndpoint(await managed.reconnect(signal)),
+        streamOwner: streamOwner
+          ? async (signal: AbortSignal) => {
+              const owner = await streamOwner(signal)
+              return { ...resolveEndpoint(owner.endpoint), verify: owner.verify }
+            }
+          : undefined,
+        restart: restartService ?? managed.restart,
       }
     : undefined
   const exit = {
@@ -267,7 +313,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
       } satisfies CliRendererConfig
       const renderer = yield* Effect.gen(function* () {
         if (handoff) {
-          handoff.renderer.useMouse = options.useMouse
+          if (!handoff.mount) handoff.renderer.useMouse = options.useMouse
           return yield* Effect.acquireRelease(Effect.succeed(handoff.renderer), (renderer) =>
             Effect.promise(async () => {
               destroyRenderer(renderer)
@@ -315,12 +361,43 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
         Effect.sync(() => process.on("SIGHUP", onSighup)),
         () => Effect.sync(() => process.off("SIGHUP", onSighup)),
       )
-      renderer.once("destroy", () => shutdown.openUnsafe())
+      const controller = new AbortController()
+      renderer.once("destroy", () => {
+        terminalClosed = true
+        controller.abort()
+        shutdown.openUnsafe()
+      })
+      const lifecycle: TuiLifecycleActions | undefined =
+        actions && streamOwner && restartService
+          ? {
+              restartTui: exclusive(async () => {
+                if (process.env.OPENCODE_DRIVE || process.env.OPENCODE_STORY || process.env.OPENCODE_ROUTE)
+                  throw new Error("Restart TUI is unavailable in simulation, story, and forced-route modes.")
+                const stage = input.stageTerminalRestart
+                if (!stage) throw new Error("A fresh terminal restart is unavailable in this client.")
+                const owner = await streamOwner(controller.signal)
+                await owner.verify(controller.signal)
+                if (
+                  !captureRestart ||
+                  terminalClosed ||
+                  renderer.controlState === RendererControlState.EXPLICIT_SUSPENDED
+                )
+                  throw new Error("Return to an available prompt before restarting the TUI.")
+                restart = stage(captureRestart())
+                destroyRenderer(renderer)
+              }),
+              restartService,
+              stopService: exclusive(async () => {
+                await actions.stopService()
+                destroyRenderer(renderer)
+              }),
+            }
+          : undefined
       yield* Effect.tryPromise(async () => {
         const mode = handoff?.mode ?? (await renderer.waitForThemeMode(1000)) ?? "dark"
         if (renderer.isDestroyed) return
 
-        await render(() => {
+        const view = () => {
           return (
             <LogProvider log={log}>
               <ExitProvider
@@ -388,7 +465,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                 }}
                               >
                                 <ClipboardProvider value={clipboard}>
-                                  <ArgsProvider {...input.args}>
+                                  <ArgsProvider {...args}>
                                     <ConfigProvider
                                       config={config}
                                       service={input.config}
@@ -398,17 +475,18 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                         <ToastProvider>
                                           <RouteProvider
                                             initialRoute={
-                                              input.args.continue
+                                              initialRoute ??
+                                              (args.continue
                                                 ? {
                                                     type: "session",
                                                     sessionID: "dummy",
                                                   }
-                                                : undefined
+                                                : undefined)
                                             }
                                           >
                                             <ClientProvider
                                               api={api}
-                                              url={input.server.endpoint.url}
+                                              url={endpoint.url}
                                               headers={headers}
                                               service={service}
                                             >
@@ -425,30 +503,46 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                                           <ClientMcp />
                                                           <LocalProvider>
                                                             <PromptStashProvider>
-                                                              <DialogProvider>
-                                                                <FrecencyProvider>
-                                                                  <PromptHistoryProvider>
-                                                                    <PromptRefProvider>
-                                                                      <EditorContextProvider>
-                                                                        <AttentionProvider>
-                                                                          <UpdateNotificationProvider
-                                                                            updater={input.updater}
-                                                                          >
-                                                                            <PanelProvider>
-                                                                              <PluginProvider
-                                                                                packages={input.packages}
-                                                                                directories={pluginDirectories}
-                                                                              >
-                                                                                <App />
-                                                                              </PluginProvider>
-                                                                            </PanelProvider>
-                                                                          </UpdateNotificationProvider>
-                                                                        </AttentionProvider>
-                                                                      </EditorContextProvider>
-                                                                    </PromptRefProvider>
-                                                                  </PromptHistoryProvider>
-                                                                </FrecencyProvider>
-                                                              </DialogProvider>
+                                                              <TuiHostBoundary
+                                                                contribute={input.contribute}
+                                                                log={log}
+                                                                lifecycle={lifecycle}
+                                                              >
+                                                                <DialogProvider>
+                                                                  <FrecencyProvider>
+                                                                    <PromptHistoryProvider>
+                                                                      <PromptRefProvider>
+                                                                        <EditorContextProvider>
+                                                                          <AttentionProvider>
+                                                                            <UpdateNotificationProvider
+                                                                              updater={input.updater}
+                                                                            >
+                                                                              <PanelProvider>
+                                                                                <PluginProvider
+                                                                                  packages={input.packages}
+                                                                                  directories={pluginDirectories}
+                                                                                >
+                                                                                  <App
+                                                                                    onActiveSession={
+                                                                                      input.onActiveSession
+                                                                                    }
+                                                                                    onRestartCapture={
+                                                                                      lifecycle
+                                                                                        ? bindRestartCapture
+                                                                                        : undefined
+                                                                                    }
+                                                                                    restarted={!!initialRoute}
+                                                                                  />
+                                                                                </PluginProvider>
+                                                                              </PanelProvider>
+                                                                            </UpdateNotificationProvider>
+                                                                          </AttentionProvider>
+                                                                        </EditorContextProvider>
+                                                                      </PromptRefProvider>
+                                                                    </PromptHistoryProvider>
+                                                                  </FrecencyProvider>
+                                                                </DialogProvider>
+                                                              </TuiHostBoundary>
                                                             </PromptStashProvider>
                                                           </LocalProvider>
                                                         </ThemeProvider>
@@ -475,7 +569,14 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
               </ExitProvider>
             </LogProvider>
           )
-        }, renderer)
+        }
+        if (handoff?.mount) {
+          handoff.mount(view)
+          renderer.targetFps = options.targetFps
+          renderer.consoleMode = "console-overlay"
+          renderer.console.keyBindings = options.consoleOptions.keyBindings
+          renderer.useMouse = options.useMouse
+        } else await render(view, renderer)
         if (handoff) {
           renderer.once(CliRenderEvents.FRAME, handoff.complete)
           renderer.requestRender()
@@ -485,6 +586,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
       return { session: exit.session, updatedVersion: exit.updatedVersion, reason: exit.reason }
     }),
   )
+  if (restart) return yield* Effect.sync(restart)
   yield* Effect.sync(() => {
     if (result.reason !== undefined)
       process.stderr.write((cliErrorMessage(result.reason) ?? errorFormat(result.reason)) + "\n")
@@ -493,12 +595,31 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   })
 })
 
-function App() {
+export type TuiRestartState = {
+  route: Omit<HomeRoute, "prompt"> | Omit<SessionRoute, "prompt">
+  draft?: Omit<DraftEntry, "onRestore">
+}
+
+function App(props: {
+  onActiveSession?: (id: string | undefined) => void
+  onRestartCapture?: (capture: (() => TuiRestartState) | undefined) => void
+  restarted?: boolean
+}) {
   const app = useTuiApp()
   const startup = useTuiStartup()
   const config = useConfig()
   const devtools = createMemo(() => config.data.debug?.devtools ?? app.channel === "local")
   const route = useRoute()
+  const reportSession = props.onActiveSession
+  if (reportSession) {
+    // The rendered route, not the tab inventory, determines where foreground signals can land.
+    createEffect(
+      on(() => {
+        const current = route.data
+        return current.type === "session" && current.sessionID !== "dummy" ? current.sessionID : undefined
+      }, reportSession),
+    )
+  }
   const dimensions = useTerminalDimensions()
   const renderer = useRenderer()
   const dialog = useDialog()
@@ -516,6 +637,28 @@ function App() {
   const location = useLocation()
   const exit = useExit()
   const promptRef = usePromptRef()
+  if (props.onRestartCapture) {
+    props.onRestartCapture(() => {
+      const current = route.data
+      const prompt = promptRef.current
+      if (
+        !prompt ||
+        current.type === "plugin" ||
+        (current.type === "session" && (current.sessionID === "dummy" || data.session.creating(current.sessionID)))
+      )
+        throw new Error("Return to an available prompt before restarting the TUI.")
+      const sessionID = current.type === "session" ? current.sessionID : undefined
+      if (hasInactiveDraft(sessionID)) throw new Error("Resolve unsent drafts in other tabs before restarting the TUI.")
+      return {
+        route:
+          current.type === "session"
+            ? { type: "session", sessionID: current.sessionID }
+            : { type: "home", location: location.ref && { ...location.ref } },
+        draft: prompt.snapshotForRestart(sessionID),
+      }
+    })
+    onCleanup(() => props.onRestartCapture?.(undefined))
+  }
   const plugins = usePlugin()
   const clipboard = useClipboard()
   const terminalEnvironment = useTuiTerminalEnvironment()
@@ -749,7 +892,7 @@ function App() {
   const paths = useTuiPaths()
   let highlighted = false
   createEffect(() => {
-    if (highlighted || !plugins.ready() || client.connection.status() !== "connected") return
+    if (props.restarted || highlighted || !plugins.ready() || client.connection.status() !== "connected") return
     highlighted = true
     const items = app.highlights ?? []
     if (config.data.highlights === false) return

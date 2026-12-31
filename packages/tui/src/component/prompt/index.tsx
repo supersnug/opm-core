@@ -31,8 +31,9 @@ import { expandPromptInputPastedText, realignPromptInputMentions } from "../../p
 import { parseSlashHead } from "../../prompt/parse"
 import { createStore, produce, unwrap } from "solid-js/store"
 import { emptyPrompt, usePromptHistory, type ChipData, type PromptInfo, type PromptPartRef } from "../../prompt/history"
-import { registerComposer, saveDraft, takeDraft } from "./draft-stash"
+import { registerComposer, saveDraft, takeDraft, type DraftEntry } from "./draft-stash"
 import { Skill } from "@opencode/schema/skill"
+import { invokeHook } from "@opencode/util/opm-named-hooks"
 import { computePromptTraits } from "../../prompt/traits"
 import { expandPastedTextPlaceholders, expandTrackedPastedText } from "../../prompt/part"
 import { usePromptStash } from "../../prompt/stash"
@@ -90,6 +91,7 @@ export type PromptRef = {
   focused: boolean
   current: PromptInfo
   mode: "normal" | "shell"
+  snapshotForRestart(sessionID: string | undefined): DraftEntry | undefined
   setMode(mode: "normal" | "shell"): void
   set(prompt: PromptInfo): void
   reset(): void
@@ -366,8 +368,11 @@ export function Prompt(props: PromptProps) {
   const history = usePromptHistory(() => ({ ...unwrap(store.prompt), mode: store.mode }))
   let disposed = false
   let pasteQueue = Promise.resolve()
+  let pendingPastes = 0
+  let pendingNativeSubmits = 0
 
   function enqueuePaste(run: (changed: () => boolean) => Promise<void>) {
+    pendingPastes++
     pasteQueue = pasteQueue
       .then(async () => {
         if (disposed || input.isDestroyed || disabled()) return
@@ -385,6 +390,7 @@ export function Prompt(props: PromptProps) {
       .catch((error) => {
         if (!disposed) toast.error(error)
       })
+      .finally(() => pendingPastes--)
     return pasteQueue
   }
 
@@ -674,6 +680,34 @@ export function Prompt(props: PromptProps) {
     get mode() {
       return store.mode
     },
+    snapshotForRestart(sessionID) {
+      if (
+        disposed ||
+        input.isDestroyed ||
+        stashSessionID !== sessionID ||
+        submitting ||
+        pendingNativeSubmits ||
+        pendingPastes
+      )
+        throw new Error("Wait for the current prompt operation to finish before restarting the TUI.")
+      if (input.plainText !== store.prompt.text) {
+        setStore("prompt", "text", input.plainText)
+        syncExtmarksWithPromptParts()
+      }
+      const prompt = store.prompt
+      if (
+        !prompt.text &&
+        !prompt.files?.length &&
+        !prompt.agents?.length &&
+        !prompt.skills?.length &&
+        !prompt.pasted.length
+      )
+        return
+      return {
+        prompt: structuredClone({ ...unwrap(prompt), mode: store.mode }),
+        cursor: input.cursorOffset,
+      }
+    },
     focus() {
       if (disabled()) return
       input.focus()
@@ -716,11 +750,13 @@ export function Prompt(props: PromptProps) {
     onCleanup(registerComposer(stashSessionID, ref))
     const saved = takeDraft(stashSessionID)
     if (store.prompt.text) return
-    if (saved && saved.prompt.text) {
+    if (saved) {
       input.setText(saved.prompt.text)
       setStore("prompt", saved.prompt)
+      if (saved.prompt.mode) setStore("mode", saved.prompt.mode)
       restoreExtmarksFromPrompt(saved.prompt)
       input.cursorOffset = Math.min(saved.cursor, measure(saved.prompt.text))
+      saved.onRestore?.()
     }
   })
 
@@ -1108,7 +1144,7 @@ export function Prompt(props: PromptProps) {
     // clears `store.prompt.text`, then awaits its own `session.create` and
     // ultimately reads the now-empty store — sending a phantom empty prompt
     // to a freshly created session.
-    if (submitting) return false
+    if (disposed || submitting) return false
     submitting = true
     try {
       return await submitInner(delivery)
@@ -1625,7 +1661,17 @@ export function Prompt(props: PromptProps) {
         return `Run a command… "${shell()[store.placeholder % shell().length]}"`
       }
       if (!list().length) return undefined
-      return `Ask anything… "${list()[store.placeholder % list().length]}"`
+      try {
+        return invokeHook(
+          "terminal.prompt.placeholder",
+          [list()[store.placeholder % list().length]],
+          (example) => `Ask anything… "${example}"`,
+        )
+      } catch {
+        const error = new Error("Named hook terminal.prompt.placeholder failed")
+        error.stack = undefined
+        throw error
+      }
     })()
     if (!value) return undefined
     const width = dimensions().width < 44 ? dimensions().width - 5 : Math.min(75, dimensions().width - 4) - 5
@@ -1797,7 +1843,15 @@ export function Prompt(props: PromptProps) {
                 if (disabled()) return
                 // IME: double-defer so the last composed character (e.g. Korean
                 // hangul) is flushed to plainText before we read it for submission.
-                setTimeout(() => setTimeout(() => submit(), 0), 0)
+                pendingNativeSubmits++
+                setTimeout(
+                  () =>
+                    setTimeout(() => {
+                      pendingNativeSubmits--
+                      void submit()
+                    }, 0),
+                  0,
+                )
               }}
               onPaste={(event: PasteEvent) => {
                 if (disabled()) {
